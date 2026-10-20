@@ -1322,8 +1322,7 @@ class SKY130Tech(HammerTechnology):
         
         # iterating through all the cells is intentional, since recent PDK versions ship all the cells in 1 GDS file; if we only pulled out the level shifter lef into its own file, we would need to extract that 1 cell into a new GDS (would need to manually do this every PDK update, not sustainable).
         # We can include all the HVL collateral, but will only instantiate the level shifter in the hammer design yaml.
-
-        # TODO(jimfang) BEFORE PROD: place edited level shifter collat in hammer plugin folder, then change this path
+        
         source_path = Path(self.get_setting("technology.sky130.misc_tapeout_collateral")) / "OPEN-PDKS-Modifications" / "sky130_fd_sc_hvl__lsbufhv2lv_1_m1_access" / "sky130_fd_sc_hvl__lsbufhv2lv_1.lef"
         
         lef_name = "sky130_fd_sc_hvl__lsbufhv2lv_1.lef"
