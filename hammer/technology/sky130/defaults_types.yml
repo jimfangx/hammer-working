@@ -17,6 +17,8 @@ technology.sky130:
   drc_deck: str
   lvs_deck: str
   pegasus_drc_rules_dir: str
+  por_drc_lvs_gds: Optional[str]
+  lvs_mixed_library_compatibility: bool
 
   # RAM paths
   # OpenRAM

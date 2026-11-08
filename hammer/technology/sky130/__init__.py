@@ -3,6 +3,7 @@
 #  See LICENSE for licence details.
 
 import functools
+import hashlib
 import importlib
 import importlib.resources
 import json
@@ -11,6 +12,22 @@ import re
 import shutil
 from pathlib import Path
 from typing import List
+
+from .lvs_netlists import (
+    IO_HIERARCHY_EXPANSIONS,
+    SCHEMATIC_PATH,
+    blackbox_subcircuits,
+    patch_pegasus_generic_poly,
+    patch_pegasus_pwell,
+    patch_pegasus_pw_diode,
+    spice_subcircuits,
+    without_subcircuits,
+)
+from .lvs_translate import translate_libraries
+from .lvs_compat import (
+    POLICY as MIXED_LVS_POLICY, build_compatibility_deck, compatibility_enabled,
+    prepare_source_overlays, prepare_compatibility_sources, compatibility_control,
+)
 
 from hammer.tech import (
     Corner,
@@ -266,7 +283,7 @@ class SKY130Tech(HammerTechnology):
                 LVSDeck(
                     tool_name="pegasus",
                     deck_name="pegasus_lvs",
-                    path=self.get_setting("technology.sky130.lvs_deck"),
+                    path="cache/sky130.pegasus.lvs.pvl",
                 ),
             ]
             drc_decks = [
@@ -424,7 +441,7 @@ class SKY130Tech(HammerTechnology):
                 LVSDeck(
                     tool_name="pegasus",
                     deck_name="pegasus_lvs",
-                    path=self.get_setting("technology.sky130.lvs_deck"),
+                    path="cache/sky130.pegasus.lvs.pvl",
                 )
             ]
             drc_decks = [
@@ -693,7 +710,10 @@ class SKY130Tech(HammerTechnology):
         self.setup_techlef()
         self.setup_io_lefs()
         self.setup_calibre_lvs_deck()
+        self.setup_pegasus_lvs_deck()
         self.setup_hvl_ls_lef()
+        # Keep a reviewable snapshot of the same TechJSON used by the tools.
+        (Path(self.cache_dir) / "sky130.tech.json").write_text(self.config.model_dump_json(indent=2))
         self.logger.info('Loaded Sky130 Tech')
 
 
@@ -1383,6 +1403,35 @@ class SKY130Tech(HammerTechnology):
                     df.write(LVS_DECK_INSERT_LINES)
         return True
 
+    def setup_pegasus_lvs_deck(self) -> bool:
+        """Patch a cache copy; YAML continues to select the original PVL source."""
+        if self.get_setting("vlsi.core.lvs_tool").split(".")[-1] != "pegasus":
+            return True
+        source = Path(os.path.expandvars(self.get_setting("technology.sky130.lvs_deck")))
+        destination = Path(self.cache_dir) / "sky130.pegasus.lvs.pvl"
+        contents = source.read_text()
+        if compatibility_enabled(self):
+            patched = build_compatibility_deck(contents)
+            policy = {"source": str(source), "source_sha256": hashlib.sha256(contents.encode()).hexdigest(),
+                      "patched_deck_sha256": hashlib.sha256(patched.encode()).hexdigest(),
+                      "compatibility_policy": MIXED_LVS_POLICY}
+        else:
+            patched = patch_pegasus_pw_diode(
+                patch_pegasus_generic_poly(patch_pegasus_pwell(contents)))
+            policy = None
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(f"// Cached by Hammer from {source}\n" + patched)
+        if policy is not None:
+            destination.with_suffix(".policy.json").write_text(json.dumps(policy, indent=2) + "\n")
+            self.logger.info("Enabled mixed-library LVS compatibility profile; policies recorded beside cached deck")
+        elif destination.with_suffix(".policy.json").exists():
+            destination.with_suffix(".policy.json").unlink()
+        for deck in self.config.lvs_decks or []:
+            if deck.tool_name == "pegasus":
+                deck.path = "cache/sky130.pegasus.lvs.pvl"
+        self.logger.info(f"Patched Pegasus LVS deck: {source} -> {destination}")
+        return True
+
     def get_tech_par_hooks(self, tool_name: str) -> List[HammerToolHookAction]:
         hooks = {
             "innovus": [
@@ -1453,16 +1502,16 @@ class SKY130Tech(HammerTechnology):
                     "generate_lvs_run_file", calibre_lvs_blackbox_srams
                 )
             )
-            pegasus_hooks.append(
-                HammerTool.make_post_insertion_hook(
-                    "generate_lvs_ctl_file", pegasus_lvs_blackbox_srams
-                )
-            )
-
         if self.get_setting("technology.sky130.stdcell_library") == "sky130_scl":
             pegasus_hooks.append(
                 HammerTool.make_post_insertion_hook(
-                    "generate_lvs_ctl_file", pegasus_lvs_add_130a_primitives
+                    "generate_lvs_ctl_file", pegasus_lvs_prepare_schematic
+                )
+            )
+        elif self.get_setting("technology.sky130.lvs_blackbox_srams"):
+            pegasus_hooks.append(
+                HammerTool.make_post_insertion_hook(
+                    "generate_lvs_ctl_file", pegasus_lvs_blackbox_srams
                 )
             )
         hooks = {"calibre": calibre_hooks, "pegasus": pegasus_hooks}
@@ -1767,18 +1816,28 @@ def calibre_lvs_blackbox_srams(ht: HammerTool) -> bool:
 
 def pegasus_lvs_blackbox_srams(ht: HammerTool) -> bool:
     assert isinstance(ht, HammerLVSTool), "Blackbox and filter SRAMs only in LVS"
-    lvs_box = ''
-    for name in SKY130Tech.sky130_sram_names():
-        lvs_box += f"\nlvs_black_box {name} -gray"
-    run_file = ht.lvs_ctl_file  # type: ignore
-    with open(run_file, "r+") as f:
-        # Remove SRAM SPICE file includes.
-        pattern = 'schematic_path.*({}).*spice;\n'.format('|'.join(SKY130Tech.sky130_sram_names()))
-        matcher = re.compile(pattern)
-        contents = f.read()
-        fixed_contents = matcher.sub("", contents) + lvs_box
-        f.seek(0)
-        f.write(fixed_contents)
+    names = SKY130Tech.sky130_sram_names()
+    macro_names = {name.casefold() for name in names}
+    bundle = Path(ht.get_setting("technology.sky130.sram22_sky130_macros")) / "sram22.spice"
+    run_file = Path(ht.lvs_ctl_file)  # type: ignore
+    contents = run_file.read_text()
+
+    def replace_sram_library(match: re.Match) -> str:
+        source = Path(match.group(1))
+        if source != bundle and source.stem.casefold() not in macro_names:
+            return match.group(0)
+        # Removing the bundle outright loses the Verilog-to-CDL port mapping.
+        # Keep the exact macro headers, but drop all transistor definitions.
+        stub = run_file.parent / f"{source.stem}.blackboxes.cdl"
+        stub.write_text(blackbox_subcircuits(source.read_text(), macro_names))
+        return f'schematic_path "{stub}" cdl;\n'
+
+    contents = SCHEMATIC_PATH.sub(replace_sram_library, contents)
+    for name in names:
+        statement = f"lvs_black_box {name} -gray;"
+        if statement not in contents:
+            contents += f"\n{statement}\n"
+    run_file.write_text(contents)
     return True
 
 # Required for SRAM22 and the PoR since they use sky130A primitives.
@@ -1798,23 +1857,96 @@ def pegasus_lvs_add_130a_primitives(ht: HammerTool) -> bool:
             )
         )
     )
-    lvs_box = ""
-    for name in primitive_paths:
-        lvs_box += f"""\nschematic_path "{name}" spice;"""
-    # this is because otherwise lvs crashes with tons of stdcell-level pin mismatches
-    lvs_box += """\nlvs_inconsistent_reduction_threshold -none;"""
-    run_file = ht.lvs_ctl_file  # type: ignore
-    with open(run_file, "r+") as f:
-        # Match primitive SPICE file includes already present in the control file.
-        pattern = "schematic_path.*({}).*spice;\n".format(
-            "|".join(primitive_paths)
-        )
-        matcher = re.compile(pattern)
-        contents = f.read()
-        fixed_contents = contents + lvs_box
-        f.seek(0)
-        f.write(fixed_contents)
+    run_file = Path(ht.lvs_ctl_file)  # type: ignore
+    contents = run_file.read_text()
+    hvl = Path(sky130a_path) / "libs.ref/sky130_fd_sc_hvl/spice/sky130_fd_sc_hvl.spice"
+    filtered_hvl = run_file.parent / "sky130_fd_sc_hvl.lvs.spice"
+    level_shifter = "sky130_fd_sc_hvl__lsbufhv2lv_1"
+    overrides = []
+    for match in SCHEMATIC_PATH.finditer(contents):
+        source = Path(match.group(1))
+        if source in (hvl, filtered_hvl):
+            continue
+        if any(cell.name.casefold() == level_shifter for cell in spice_subcircuits(source.read_text())):
+            overrides.append(source)
+    if len(set(overrides)) > 1:
+        raise ValueError(f"Multiple custom definitions of {level_shifter}: {overrides}")
+    if overrides:
+        # The PoR needs other HVL cells; retain them and use only the custom
+        # extraction for the modified level shifter.
+        filtered_hvl.write_text(without_subcircuits(hvl.read_text(), {level_shifter}))
+        primitive_paths = [str(filtered_hvl) if Path(path) == hvl else path for path in primitive_paths]
+
+    # Replace rather than append managed imports, so repeated hook calls do not
+    # introduce duplicate subcircuits or stale unfiltered HVL definitions.
+    managed_paths = set(primitive_paths) | {str(hvl), str(filtered_hvl)}
+    contents = SCHEMATIC_PATH.sub(
+        lambda match: "" if match.group(1) in managed_paths else match.group(0), contents
+    )
+    contents += "\n" + "\n".join(
+        f'schematic_path "{path}" spice;' for path in primitive_paths
+    ) + "\n"
+    # Required to avoid inconsistent stdcell reductions in this mixed-library flow.
+    if "lvs_inconsistent_reduction_threshold -none;" not in contents:
+        contents += "lvs_inconsistent_reduction_threshold -none;\n"
+    run_file.write_text(contents)
     return True
+
+def pegasus_lvs_prepare_schematic(ht: HammerTool) -> bool:
+    """Prepare overrides/boxes, then replace simulation imports with LVS CDL."""
+    assert isinstance(ht, HammerLVSTool), "Translate netlists only in LVS"
+    control = Path(ht.lvs_ctl_file)  # type: ignore
+    output = control.parent / "sky130.pegasus.lvs.cdl"
+    compatibility = compatibility_enabled(ht)
+    matches = list(SCHEMATIC_PATH.finditer(control.read_text()))
+    if len(matches) == 1 and Path(matches[0][1]) == output:
+        if compatibility:
+            saved = json.loads(output.with_suffix(".json").read_text())
+            if saved.get("mixed_library_compatibility") != MIXED_LVS_POLICY:
+                raise ValueError("Regenerate the Hammer LVS control to enable the mixed-library compatibility profile")
+            if saved.get("compiled_cdl_sha256") != hashlib.sha256(output.read_bytes()).hexdigest():
+                raise ValueError("Generated mixed-library CDL changed; regenerate the Hammer LVS control")
+        return True
+    if compatibility and ht.get_setting("technology.sky130.lvs_blackbox_srams"):
+        raise ValueError("Mixed-library compatibility profile requires full SRAM comparison")
+    pegasus_lvs_add_130a_primitives(ht)
+    if ht.get_setting("technology.sky130.lvs_blackbox_srams"):
+        pegasus_lvs_blackbox_srams(ht)
+    contents = control.read_text()
+    paths = [Path(match[1]) for match in SCHEMATIC_PATH.finditer(contents)]
+    overlays = []
+    if compatibility:
+        paths, overlays = prepare_source_overlays(paths, control.parent)
+    manifest = translate_libraries(paths, output, preserve_esd_subtypes=compatibility)
+    if compatibility:
+        expansions = prepare_compatibility_sources(output, manifest, ht.top_module, ht.get_physical_only_cells())
+        manifest["source_overlays"] = overlays
+        manifest["compiled_cdl_sha256"] = hashlib.sha256(output.read_bytes()).hexdigest()
+        output.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")
+        contents += "\n" + compatibility_control(expansions)
+    contents = SCHEMATIC_PATH.sub("", contents)
+    for cell in manifest["source_only_placeholders"]:
+        # These allowlisted IO source views contain no extractable circuit.
+        # Preserve the declaration/pin mapping and filter only source instances.
+        for statement in (f"lvs_black_box {cell} -source;",
+                          f"lvs_filter_device {cell} -open -source;"):
+            if statement not in contents:
+                contents += "\n" + statement + "\n"
+    available = {name.casefold() for name in manifest["cell_sources"]}
+    expansions = [name for name in IO_HIERARCHY_EXPANSIONS if name in available]
+    if expansions and not compatibility:
+        # A standalone IO primary must still be compared. Ordinary standard
+        # cells, SRAMs, and the parent pad wrapper keep their existing bindings.
+        expansions = [name for name in expansions if name != ht.top_module.casefold()]
+        if expansions:
+            statement = "lvs_exclude_hcell " + " ".join(expansions) + ";"
+            if statement not in contents:
+                contents += "\n" + statement + "\n"
+    control.write_text(f'schematic_path "{output}" cdl;\n' + contents)
+    for limitation in manifest["deck_limitations"]:
+        ht.logger.warning(f"Sky130 LVS translation: {limitation}")
+    return True
+
 
 def sram22_lvs_recognize_gates_all(ht: HammerTool) -> bool:
     assert isinstance(ht, HammerLVSTool), "Change 'LVS RECOGNIZE GATES' from 'NONE' to 'ALL' for SRAM22"

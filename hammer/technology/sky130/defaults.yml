@@ -40,6 +40,16 @@ technology.sky130:
   drc_blackbox_srams: false
   lvs_blackbox_srams: false
 
+  # Explicit profile validated on Sky130RocketConfig with Cadence SCL and
+  # openPDKs IO/SRAM/PoR. Ordinary MOS/poly/real M1-M4 checks remain strict;
+  # ESD W/L=7%/1%, M5=1%, PADISO equivalent W=5%, annotated SHORT W/L omitted.
+  # This is a compatibility policy, not vendor-qualified geometric signoff.
+  lvs_mixed_library_compatibility: false
+
+  # Optional alternate PoR layout for the chip verification stream. By default
+  # retain the GDS paired with the configured PoR SPICE library.
+  por_drc_lvs_gds: null
+
   io_file: "extra/efabless_template.io"  # IO ring - take this template and modify for your own use
   io_file_meta: prependlocal
 
