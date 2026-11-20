@@ -113,7 +113,7 @@ class SKY130Tech(HammerTechnology):
             libs += [
                 Library(
                     lef_file=os.path.join(SKY130_SCL, "sky130_scl_9T_tech/lef/sky130_scl_9T_phyCells.lef"),
-                    gds_file=os.path.join(SKY130_SCL, "sky130_scl_9T_tech/gds/sky130_scl_9T_tech.gds"),
+                    gds_file=os.path.join(SKY130_SCL, "sky130_scl_9T_tech/gds/sky130_scl_9T_phyCells.gds"),
                     provides=[Provide(lib_type="technology")],
                 ),
             ]
@@ -386,7 +386,10 @@ class SKY130Tech(HammerTechnology):
                 
                 SpecialCell(
                     cell_type=CellType("ctsgate"), name=[
-                        "ICGX1"
+                        "ICGX1",
+                        "ICGX2",
+                        "ICGX4",
+                        # ICGPREC cells are not added yet: the installed CDL has a concrete inconsistency - its subcircuit header omits TE, although internal transistors use it and LEF/Verilog expose it. That needs correction before using these cells through LVS.
                     ]
                 ),
                 
@@ -396,13 +399,15 @@ class SKY130Tech(HammerTechnology):
             # Generate standard cell library
             library = slib
             
-            # grab corners
-            # TODO(jimfang) can this process a lib.gz directly or do we need to unzip it when installing the PDK?
+            # Load canonical corners only, excluding backups and derived
+            # variants such as *_nldm_dontFalse.lib.gz. Hammer handles gzip.
             STDCELL_LIBRARY_BASE_PATH = os.path.join(SKY130_SCL, "sky130_scl_9T")
-            lib_corner_files[STDCELL_LIBRARY_BASE_PATH] = os.listdir(
-                os.path.join(STDCELL_LIBRARY_BASE_PATH, "lib")
+            cornerfiles = os.listdir(os.path.join(STDCELL_LIBRARY_BASE_PATH, "lib"))
+            lib_corner_files[STDCELL_LIBRARY_BASE_PATH] = sorted(
+                name for name in cornerfiles
+                if re.fullmatch(r"sky130_(?:ff|ss|tt)_[^_]+_[^_]+_nldm\.lib(?:\.gz)?", name)
+                and not (name.endswith(".gz") and name[:-3] in cornerfiles)
             )
-            lib_corner_files[STDCELL_LIBRARY_BASE_PATH].sort()
             
             # Generate stackup
             metals = []  # type: List[Metal]
@@ -479,7 +484,7 @@ class SKY130Tech(HammerTechnology):
                 if "ccsnoise" in cornerfilename:
                     continue  # ignore duplicate corner.lib/corner_ccsnoise.lib files
 
-                tmp = cornerfilename.replace(".lib", "").strip("_nldm")
+                tmp = re.sub(r"\.lib(?:\.gz)?$", "", cornerfilename)
                 if tmp + "_ccsnoise.lib" in lib_corner_files:
                     cornerfilename = (
                         tmp + "_ccsnoise.lib"
