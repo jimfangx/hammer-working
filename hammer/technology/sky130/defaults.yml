@@ -46,12 +46,10 @@ technology.sky130:
   # This is a compatibility policy, not vendor-qualified geometric signoff.
   lvs_mixed_library_compatibility: false
 
-  # Optional alternate PoR layout for the chip verification stream. By default
-  # retain the GDS paired with the configured PoR SPICE library.
-  por_drc_lvs_gds: null
-
   io_file: "extra/efabless_template.io"  # IO ring - take this template and modify for your own use
   io_file_meta: prependlocal
+  # Optional spreadsheet plan used by the project's chip IO-ring hooks.
+  io_plan_csv: null
 
   stdcell_library: "sky130_fd_sc_hd"  # Choose between "sky130_fd_sc_hd" (open-source) or "sky130_scl" (Cadence)
 

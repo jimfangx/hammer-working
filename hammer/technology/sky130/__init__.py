@@ -24,6 +24,7 @@ from .lvs_netlists import (
     without_subcircuits,
 )
 from .lvs_translate import translate_libraries
+from .io_collateral import prepare_io_collateral
 from .lvs_compat import (
     POLICY as MIXED_LVS_POLICY, build_compatibility_deck, compatibility_enabled,
     prepare_source_overlays, prepare_compatibility_sources, compatibility_control,
@@ -709,6 +710,9 @@ class SKY130Tech(HammerTechnology):
             self.setup_verilog()
         self.setup_techlef()
         self.setup_io_lefs()
+        if compatibility_enabled(self):
+            # Apply the same checked cell views to P&R, DRC and LVS imports.
+            prepare_io_collateral(self.config.libraries, self.cache_dir)
         self.setup_calibre_lvs_deck()
         self.setup_pegasus_lvs_deck()
         self.setup_hvl_ls_lef()
@@ -1919,7 +1923,11 @@ def pegasus_lvs_prepare_schematic(ht: HammerTool) -> bool:
         paths, overlays = prepare_source_overlays(paths, control.parent)
     manifest = translate_libraries(paths, output, preserve_esd_subtypes=compatibility)
     if compatibility:
-        expansions = prepare_compatibility_sources(output, manifest, ht.top_module, ht.get_physical_only_cells())
+        verilog_sources = [Path(match[1]) for match in re.finditer(
+            r'^\s*schematic_path\s+"([^"\n]+)"\s+verilog\b', contents, re.I | re.M)]
+        expansions = prepare_compatibility_sources(
+            output, manifest, ht.top_module, ht.get_physical_only_cells(),
+            schematic_files=verilog_sources)
         manifest["source_overlays"] = overlays
         manifest["compiled_cdl_sha256"] = hashlib.sha256(output.read_bytes()).hexdigest()
         output.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")

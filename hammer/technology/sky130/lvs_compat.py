@@ -20,7 +20,7 @@ from .lvs_translate import instance, logical_lines
 
 SETTING = "technology.sky130.lvs_mixed_library_compatibility"
 POLICY = {
-    "version": 1,
+    "version": 5,
     "ordinary_mos_poly_and_real_m1_m4_tolerance_percent": 0,
     "esd_mos_width_length_tolerance_percent": [7, 1],
     "m5_width_length_tolerance_percent": 1,
@@ -84,28 +84,29 @@ def prepare_source_overlays(paths, directory):
     return result, changes
 
 
-def prepare_compatibility_sources(output, manifest, primary, physical_only):
+def prepare_compatibility_sources(output, manifest, primary, physical_only, *, schematic_files=()):
     """Apply source subtype policies and return complete-circuit hierarchy expansions."""
     missing = {"FILL_DECAP8", "FILL_DECAP16"} - set(physical_only)
     if missing:
         raise ValueError(f"Mixed-library profile requires source physical-only decap exclusions: {sorted(missing)}")
     source, shorts = classify_source_shorts(Path(output).read_text())
     source, rings = classify_padiso_rings(source)
-    if not shorts or set(rings) != PADISO_CELLS:
-        raise ValueError("Mixed-library profile expects the validated IO source family")
+    # IO imports may be absent in a core-only flow or contain just a subset
+    # of the library. The classifiers still validate every applicable cell
+    # and annotation they encounter; do not require unrelated definitions.
     Path(output).write_text(source)
+    padiso_roots = padiso_wrapper_roots(source)
+    padiso_wrappers = sorted(padiso_roots)
     expansions = [*IO_HIERARCHY_EXPANSIONS,
                   "sky130_ef_io__gpiov2_pad_wrapped", "sky130_fd_io__top_xres4v2",
                   "sky130_fd_io__top_power_lvc_wpad", "sky130_fd_io__top_ground_lvc_wpad",
-                  "sky130_ef_io__vssa_hvc_clamped_pad", "sky130_ef_io__vdda_hvc_clamped_pad"]
+                  *padiso_wrappers]
     aggregates = [Path(e["path"]) for e in manifest["sources"] if Path(e["path"]).name == "sram22.spice"]
     if len(aggregates) > 1:
         raise ValueError("Expected at most one SRAM22 source bundle")
     if aggregates:
         library = aggregates[0]
-        individual = {macro: circuit_fingerprints((library.parent / macro / (macro + ".spice")).read_text())
-                      for macro in MACROS}
-        audit = namespace_audit(circuit_fingerprints(library.read_text()), individual)
+        audit = audit_sram_namespace(library, primary, schematic_files)
         scl = {name.casefold() for name, origin in manifest["cell_sources"].items() if "sky130_scl" in origin}
         if scl.intersection(audit["excluded_internal_hcells"]):
             raise ValueError("SRAM hierarchy expansion would affect Cadence standard cells")
@@ -115,6 +116,9 @@ def prepare_compatibility_sources(output, manifest, primary, physical_only):
     expansions = sorted({name for name in expansions if name.casefold() in available and name.casefold() != primary.casefold()})
     manifest.update({"mixed_library_compatibility": POLICY,
                      "annotated_io_short_model_changes": shorts, "padiso_model_changes": rings,
+                     "padiso_wrapper_expansions": padiso_wrappers,
+                     "padiso_wrapper_roots": padiso_roots,
+                     "imported_padiso_cells": sorted(rings),
                      "hierarchy_expansions": expansions})
     manifest["deck_limitations"] = [text for text in manifest["deck_limitations"]
                                      if not text.startswith(("metal resistors:", "cap_mim_m3_2:"))]
@@ -316,6 +320,55 @@ PADISO_CELLS = frozenset("sky130_fd_io__" + name for name in (
 ))
 
 
+def io_clamp_cells(text):
+    """Discover imported EF clamp variants, including numbered clamped variants."""
+    return sorted(block.name.casefold() for block in spice_subcircuits(text)
+                  if re.fullmatch(r"sky130_ef_io__\w+_clamped\d*_pad", block.name, re.I))
+
+
+def padiso_wrapper_roots(text):
+    """Map every applicable EF wrapper to its qualified FD PADISO descendants.
+
+    Ring partitioning can promote devices out of any enclosing EF wrapper.
+    Discover these wrappers from the source call graph instead of enumerating
+    the clamp variants used by one padframe. All devices remain compared.
+    Unknown clamp topologies require qualification instead of silently keeping
+    the old comparison boundary.
+    """
+    children = {}
+    for block in spice_subcircuits(text):
+        calls = []
+        for line in logical_lines(text[block.start:block.end]):
+            if line.lstrip().lower().startswith("x"):
+                positional, _ = instance(line)
+                calls.append(positional[-1].casefold())
+        children[block.name.casefold()] = calls
+    visiting = set()
+
+    @lru_cache(None)
+    def roots(name):
+        if name in PADISO_CELLS:
+            return frozenset([name])
+        if name in visiting:
+            raise ValueError(f"Recursive IO wrapper hierarchy: {name}")
+        visiting.add(name)
+        result = frozenset(root for child in children.get(name, []) for root in roots(child))
+        visiting.remove(name)
+        return result
+
+    wrappers = {name: sorted(roots(name)) for name in sorted(children)
+                if name.startswith("sky130_ef_io__") and roots(name)}
+    unqualified = set(io_clamp_cells(text)) - wrappers.keys()
+    if unqualified:
+        raise ValueError(f"Unqualified IO clamp topology (no qualified PADISO descendant): {sorted(unqualified)}")
+    return wrappers
+
+
+def padiso_wrapper_expansions(text):
+    """Return source-discovered EF boundaries whose complete circuits expand."""
+    return sorted(padiso_wrapper_roots(text))
+
+
 def classify_padiso_rings(text):
     """Distinguish the four qualified pads' RIL/RIR models, preserving dimensions."""
     pieces, changes, previous = [], {}, 0
@@ -383,10 +436,6 @@ lvs_check_property R (res_io_padiso_m3) W w -tolerance 0;
         deck = deck.replace("lvs_check_property R (res_io_padiso_m3) W w -tolerance 0;",
                             f"lvs_check_property R (res_io_padiso_m3) W w -tolerance {width_tolerance};")
     return deck
-
-
-MACROS = ("sram22_64x22m4w22", "sram22_64x24m4w8",
-          "sram22_512x32m4w8", "sram22_512x64m4w8")
 
 
 def edge_device_candidate(deck):
@@ -471,6 +520,65 @@ def circuit_fingerprints(text):
     return {name: fingerprint(name) for name in definitions}
 
 
+def audit_sram_namespace(library, primary, schematic_files=()):
+    """Audit the SRAM22 roots instantiated by the current schematic, not a design preset."""
+    library = Path(library)
+    text = library.read_text()
+    roots = {block.name.casefold(): block.name for block in spice_subcircuits(text)
+             if re.fullmatch(r"sram22_\d+x\d+m\d+w\d+", block.name, re.I)}
+    selected = {primary.casefold()} & roots.keys()
+    paths = [Path(path) for path in schematic_files]
+    # Stream the mapped Verilog: a large design need not be loaded into memory.
+    # Match complete master tokens, including escaped Verilog identifiers, and
+    # ignore comments so mentioning an unused macro does not select it.
+    token = re.compile(r"[A-Za-z_$][\w$]*")
+    for path in paths:
+        in_comment = False
+        with path.open() as stream:
+            for line in stream:
+                fragments = []
+                while line:
+                    if in_comment:
+                        end = line.find("*/")
+                        if end < 0:
+                            break
+                        line, in_comment = line[end + 2:], False
+                    else:
+                        start, inline = line.find("/*"), line.find("//")
+                        if inline >= 0 and (start < 0 or inline < start):
+                            fragments.append(line[:inline])
+                            break
+                        if start < 0:
+                            fragments.append(line)
+                            break
+                        fragments.append(line[:start])
+                        line, in_comment = line[start + 2:], True
+                selected.update(word.casefold() for word in token.findall(" ".join(fragments))
+                                if word.casefold() in roots)
+    # Isolated library diagnostics may have no top-level Verilog. Audit every
+    # imported root in that case rather than silently falling back to a preset.
+    if not paths and not selected:
+        selected = set(roots)
+    aggregate = circuit_fingerprints(text)
+    individual = {}
+    provenance = []
+    for key in sorted(selected):
+        name = roots[key]
+        source = library.parent / name / (name + ".spice")
+        content = source.read_bytes()  # Missing selected collateral is an error.
+        individual[key] = circuit_fingerprints(content.decode())
+        provenance.append({"macro": name, "path": str(source),
+                           "sha256": hashlib.sha256(content).hexdigest()})
+    audit = namespace_audit(aggregate, individual)
+    if set(audit["excluded_internal_hcells"]) & roots.keys():
+        raise ValueError("Internal namespace expansion would include an SRAM macro boundary")
+    audit.update({"available_macro_roots": sorted(roots),
+                  "selection": "schematic" if paths or primary.casefold() in roots else "all imported roots",
+                  "schematic_files": [str(path) for path in paths],
+                  "individual_sources": provenance})
+    return audit
+
+
 def namespace_audit(aggregate, individuals):
     """Find ambiguous internal names and their aggregate equivalents."""
     index = defaultdict(list)
@@ -485,7 +593,8 @@ def namespace_audit(aggregate, individuals):
                 variants[name][macro] = signature
     collisions, excluded = {}, set()
     for name, by_macro in variants.items():
-        if len(set(by_macro.values())) < 2:
+        if (len(set(by_macro.values())) < 2
+                and all(aggregate.get(name) == signature for signature in by_macro.values())):
             continue
         equivalents = {macro: sorted(index[signature]) for macro, signature in by_macro.items()}
         if any(not names for names in equivalents.values()):

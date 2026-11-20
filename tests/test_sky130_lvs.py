@@ -79,7 +79,9 @@ def test_mixed_library_profile_hook_is_explicit_idempotent_and_preserves_strict_
         "RIR P_CORE PADISOR res_generic_m3 w=1.1825e-5 l=1e-8\n.ends\n"
         for name in sorted(PADISO_CELLS)) +
         ".subckt sky130_fd_io__short_fixture a b\n* RI1 a b short\n"
-        "RI1 a b res_generic_m1 w=1e-6 l=1e-8\n.ends\n")
+        "RI1 a b res_generic_m1 w=1e-6 l=1e-8\n.ends\n"
+        ".subckt sky130_ef_io__vccd_lvc_clamped_pad P A B\n"
+        "Xpad P A B sky130_fd_io__top_power_lvc_wpad\n.ends\n")
     settings = {"technology.sky130.lvs_mixed_library_compatibility": True,
                 "technology.sky130.lvs_blackbox_srams": False}
     tool = make_tool(tmp_path, settings)
@@ -99,7 +101,17 @@ def test_mixed_library_profile_hook_is_explicit_idempotent_and_preserves_strict_
     assert manifest["mixed_library_compatibility"]["ordinary_mos_poly_and_real_m1_m4_tolerance_percent"] == 0
     assert "lvs_filter_device FILL_DECAP8 -open -layout;" in first
     assert "virtual_connect" not in first and "lvs_join_nets" not in first
+    assert "sky130_ef_io__vccd_lvc_clamped_pad" in manifest["hierarchy_expansions"]
+    assert manifest["padiso_wrapper_expansions"] == ["sky130_ef_io__vccd_lvc_clamped_pad"]
+    assert manifest["padiso_wrapper_roots"] == {
+        "sky130_ef_io__vccd_lvc_clamped_pad": ["sky130_fd_io__top_power_lvc_wpad"]}
     assert cells.read_text().count("res_io_short_m1") == 0
+    stale = json.loads(json.dumps(manifest))
+    stale["mixed_library_compatibility"]["version"] = 1
+    output.with_suffix(".json").write_text(json.dumps(stale))
+    with pytest.raises(ValueError, match="Regenerate the Hammer LVS control"):
+        pegasus_lvs_prepare_schematic(tool)
+    output.with_suffix(".json").write_text(json.dumps(manifest))
     output.write_text(output.read_text() + "* altered\n")
     with pytest.raises(ValueError, match="Generated mixed-library CDL changed"):
         pegasus_lvs_prepare_schematic(tool)
@@ -113,6 +125,53 @@ def test_mixed_profile_refuses_unvalidated_por_source_and_nonphysical_decap_filt
         prepare_source_overlays([source], tmp_path / "run")
     with pytest.raises(ValueError, match="physical-only decap exclusions"):
         prepare_compatibility_sources(source, {}, "ChipTop", [])
+
+
+@pytest.mark.parametrize("pads", [[], ["top_power_lvc_wpad"],
+                                  ["top_power_lvc_wpad", "top_ground_lvc_wpad"]])
+def test_compatibility_accepts_core_only_and_partial_io_imports(tmp_path, pads):
+    from hammer.technology.sky130.lvs_compat import prepare_compatibility_sources
+    source = ".subckt core d g s b\nM0 d g s b nfet_01v8 L=0.15e-6 W=1e-6\n.ends\n"
+    for name in pads:
+        source += (f".subckt sky130_fd_io__{name} P_CORE PADISOL PADISOR\n"
+                   "RIL P_CORE PADISOL res_generic_m3 w=1.1825e-5 l=1e-8\n"
+                   "RIR P_CORE PADISOR res_generic_m3 w=1.1825e-5 l=1e-8\n.ends\n")
+    output = tmp_path / "source.cdl"
+    output.write_text(source)
+    manifest = {"sources": [], "deck_limitations": [],
+                "cell_sources": {b.name: "fixture" for b in spice_subcircuits(source)}}
+    prepare_compatibility_sources(output, manifest, "core", ["FILL_DECAP8", "FILL_DECAP16"])
+    assert manifest["imported_padiso_cells"] == sorted("sky130_fd_io__" + p for p in pads)
+    assert manifest["annotated_io_short_model_changes"] == {}
+    assert source.split(".ends\n", 1)[0] in output.read_text()
+    if not pads:
+        assert output.read_text() == source
+        assert manifest["hierarchy_expansions"] == []
+    else:
+        # Reduced imports still reject a malformed PADISO definition.
+        output.write_text(source.replace("RIR P_CORE PADISOR", "RIR P_CORE PADISOL"))
+        with pytest.raises(ValueError, match="Unexpected ring terminal"):
+            prepare_compatibility_sources(output, manifest, "core", ["FILL_DECAP8", "FILL_DECAP16"])
+
+
+def test_no_io_lvs_hook_retains_mixed_library_profile_without_io_definitions(tmp_path, monkeypatch):
+    source = tmp_path / "core.cdl"
+    source.write_text(".subckt core d g s b\nM0 d g s b nfet_01v8 L=0.15e-6 W=1e-6\n.ends\n")
+    tool = make_tool(tmp_path, {"technology.sky130.use_io_cells": False,
+                               "technology.sky130.lvs_mixed_library_compatibility": True,
+                               "technology.sky130.lvs_blackbox_srams": False})
+    tool.top_module = "core"
+    tool.get_physical_only_cells = lambda: ["FILL_DECAP8", "FILL_DECAP16"]
+    tool.logger = HammerVLSILogging.context("no-io-profile-test")
+    monkeypatch.setattr("hammer.technology.sky130.pegasus_lvs_add_130a_primitives", lambda _: True)
+    Path(tool.lvs_ctl_file).write_text(f'schematic_path "{source}" cdl;\n')
+    assert pegasus_lvs_prepare_schematic(tool)
+    manifest = json.loads((tmp_path / "sky130.pegasus.lvs.json").read_text())
+    assert manifest["mixed_library_compatibility"]["ordinary_mos_poly_and_real_m1_m4_tolerance_percent"] == 0
+    assert manifest["imported_padiso_cells"] == []
+    assert manifest["padiso_wrapper_expansions"] == []
+    assert manifest["hierarchy_expansions"] == []
+    assert "nfet_01v8" in (tmp_path / "sky130.pegasus.lvs.cdl").read_text()
 
 
 def test_io_short_classification_preserves_real_resistors_and_rejects_wrong_terminals():
@@ -168,6 +227,101 @@ def test_padiso_width_policy_changes_only_the_explicit_equivalent_model_check():
         helper["partition_ring_deck"](original, width_tolerance=10)
 
 
+def test_padiso_wrappers_are_discovered_transitively_without_expanding_other_cells():
+    from hammer.technology.sky130.lvs_compat import padiso_wrapper_expansions
+    source = (
+        ".subckt sky130_fd_io__top_power_lvc_wpad a b\nR0 a b res_io_padiso_m3 w=1 l=1\n.ends\n"
+        ".subckt sky130_ef_io__new_clamp_variant a b\n"
+        "Xpad a b\n+ sky130_fd_io__top_power_lvc_wpad m=1\n.ends\n"
+        ".subckt sky130_ef_io__outer a b\nXpad a b sky130_ef_io__new_clamp_variant\n.ends\n"
+        ".subckt unrelated a b\nXpad a b sky130_ef_io__outer\n.ends\n"
+        ".subckt sky130_ef_io__unrelated a b\nXpad a b other_cell\n.ends\n")
+    assert padiso_wrapper_expansions(source) == ["sky130_ef_io__new_clamp_variant", "sky130_ef_io__outer"]
+    assert "res_io_padiso_m3" in source  # Discovery does not rewrite circuitry.
+    with pytest.raises(ValueError, match="Recursive IO wrapper"):
+        padiso_wrapper_expansions(".subckt sky130_ef_io__loop a\nX0 a sky130_ef_io__loop\n.ends\n")
+    with pytest.raises(ValueError, match="Unqualified IO clamp topology"):
+        padiso_wrapper_expansions(".subckt sky130_ef_io__future_clamped4_pad a\nX0 a unknown_pad\n.ends\n")
+
+
+@pytest.mark.parametrize("clamp,root", [
+    ("vddio_hvc_clamped_pad", "top_power_hvc_wpadv2"),
+    ("vssio_hvc_clamped_pad", "top_ground_hvc_wpad"),
+    ("vdda_hvc_clamped_pad", "top_power_hvc_wpadv2"),
+    ("vssa_hvc_clamped_pad", "top_ground_hvc_wpad"),
+    ("vccd_lvc_clamped_pad", "top_power_lvc_wpad"),
+    ("vssd_lvc_clamped_pad", "top_ground_lvc_wpad"),
+    ("vccd_lvc_clamped2_pad", "top_power_lvc_wpad"),
+    ("vssd_lvc_clamped2_pad", "top_ground_lvc_wpad"),
+    ("vccd_lvc_clamped3_pad", "top_power_lvc_wpad"),
+    ("vssd_lvc_clamped3_pad", "top_ground_lvc_wpad"),
+    ("vddio_lvc_clamped_pad", "top_power_lvc_wpad"),
+    ("vssio_lvc_clamped_pad", "top_ground_lvc_wpad"),
+])
+def test_each_available_clamp_works_without_other_padframe_variants(tmp_path, clamp, root):
+    from hammer.technology.sky130.lvs_compat import (
+        PADISO_CELLS, compatibility_control, io_clamp_cells, prepare_compatibility_sources,
+    )
+    name, master = "sky130_ef_io__" + clamp, "sky130_fd_io__" + root
+    source = "".join(
+        f".subckt {cell} P_CORE PADISOL PADISOR\n"
+        "RIL P_CORE PADISOL res_generic_m3 w=1.1825e-5 l=1e-8\n"
+        "RIR P_CORE PADISOR res_generic_m3 w=1.1825e-5 l=1e-8\n.ends\n"
+        for cell in sorted(PADISO_CELLS))
+    source += (f".subckt {name} p l r\nXpad p l r {master}\n.ends\n"
+               ".subckt sky130_fd_io__short_fixture a b\n* RI1 a b short\n"
+               "RI1 a b res_generic_m1 w=1e-6 l=1e-8\n.ends\n")
+    output = tmp_path / "source.cdl"
+    output.write_text(source)
+    manifest = {"sources": [], "deck_limitations": [],
+                "cell_sources": {b.name: "fixture" for b in spice_subcircuits(source)}}
+    expanded = prepare_compatibility_sources(output, manifest, "ChipTop", ["FILL_DECAP8", "FILL_DECAP16"])
+    assert io_clamp_cells(source) == [name]
+    assert name in expanded
+    assert manifest["padiso_wrapper_roots"] == {name: [master]}
+    control = compatibility_control(expanded)
+    assert "virtual_connect" not in control and "lvs_join_nets" not in control
+    assert f"Xpad p l r {master}" in output.read_text()
+    # The same clamp remains a comparison root when checked by itself.
+    output.write_text(source)
+    assert name not in prepare_compatibility_sources(
+        output, manifest, name, ["FILL_DECAP8", "FILL_DECAP16"])
+
+
+def test_clamp_qualification_preserves_source_circuits_and_chip_inputs(tmp_path):
+    helper = runpy.run_path(str(Path(__file__).resolve().parents[2] / "sky130-clamp-lvs.py"))
+    leaf = ".subckt pad a b\nR0 a b res_io_padiso_m3 w=1.1825e-5 l=1e-8\n.ends\n"
+    root = ".subckt clamp a b\nX0 a b pad\n.ends\n"
+    unused = ".subckt unrelated a b\nR0 a b res_generic_m3 w=1 l=2\n.ends\n"
+    reduced = helper["reachable_source"](leaf + root + unused, ["clamp"])
+    assert leaf in reduced and root in reduced and unused not in reduced
+    with pytest.raises(ValueError, match="Unresolved"):
+        helper["reachable_source"](root, ["clamp"])
+    with pytest.raises(ValueError, match="global statements"):
+        helper["reachable_source"](".param width=1\n" + leaf + root, ["clamp"])
+    control = ('schematic_path "/old/chip.cdl" cdl;\n'
+               'schematic_path "/old/chip.v" verilog -detect_buses;\n'
+               'schematic_primary ChipTop;\nlayout_primary ChipTop;\n'
+               'layout_path "/old/chip.gds";\nlvs_power_name VDD;\nlvs_ground_name VSS;\n'
+               'lvs_report_file "/old/ChipTop.lvs_results";\n'
+               'results_db -erc "/old/ChipTop.erc_errors" -ascii;\n'
+               'report_summary -erc "/old/ChipTop.erc_results" -replace;\n'
+               'lvs_exclude_hcell old_helper;\nlvs_write_netlist -layout "/old/dump.cdl";\n')
+    candidate = helper["case_control"](control, tmp_path, {"old_helper", "clamp"})
+    for line in control.splitlines()[:7]:
+        assert line in candidate
+    assert '"/old/ChipTop.' not in candidate and '"/old/dump.cdl"' not in candidate
+    assert "lvs_exclude_hcell clamp old_helper;" in candidate
+    assert "virtual_connect" not in candidate and "lvs_join_nets" not in candidate
+    isolated = helper["case_control"](control, tmp_path, {"clamp", "pad"}, primary="clamp",
+                                        layout=tmp_path / "subset.gds", source=tmp_path / "subset.cdl")
+    assert "verilog" not in isolated and "lvs_power_name" not in isolated
+    assert "lvs_exclude_hcell pad;" in isolated and "schematic_primary clamp;" in isolated
+    assert '"/old/chip.' not in isolated
+    with pytest.raises(ValueError, match="Unexpected virtual connection"):
+        helper["case_control"](control + "virtual_connect -depth all;\n", tmp_path, set())
+
+
 def test_sram_namespace_audit_distinguishes_sizing_without_changing_macro_circuits():
     helper = runpy.run_path(str(Path(__file__).resolve().parents[2] / "sky130-sram-lvs.py"))
     def leaf(name, width):
@@ -191,6 +345,39 @@ def test_sram_namespace_audit_distinguishes_sizing_without_changing_macro_circui
         helper["namespace_audit"](aggregate, wrong)
     with pytest.raises(ValueError, match="Recursive SRAM"):
         fingerprint(".SUBCKT loop a\nX1 a loop\n.ENDS\n")
+
+
+def test_sram_namespace_discovers_selected_macros_and_single_macro_aliases(tmp_path):
+    from hammer.technology.sky130.lvs_compat import audit_sram_namespace
+    def leaf(name, width):
+        return f".subckt {name} d g s b\nX0 d g s b sky130_fd_pr__nfet_01v8 w={width} l=0.15\n.ends\n"
+    def macro(name, child):
+        return f".subckt {name} d g s b\nX1 d g s b {child}\n.ends\n"
+    names = ["sram22_128x32m4w8", "sram22_512x128m4w8", "sram22_256x16m8w8"]
+    bundle = tmp_path / "sram22.spice"
+    bundle.write_text(leaf("driver", 1) + leaf("driver_9", 2) +
+                      macro(names[0], "driver") + macro(names[1], "driver_9") +
+                      macro(names[2], "driver"))
+    for name, width in zip(names, [1, 2, 1]):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / (name + ".spice")).write_text(leaf("driver", width) + macro(name, "driver"))
+    netlist = tmp_path / "chip.v"
+    netlist.write_text(f"// {names[2]} is unused\n/* {names[0]}\n unused */\n"
+                       f"{names[1]} \\cache/mem ( .d(d) );\n")
+    audit = audit_sram_namespace(bundle, "ChipTop", [netlist])
+    assert audit["macro_circuits_match_individual_sources"] == [names[1]]
+    assert audit["excluded_internal_hcells"] == ["driver", "driver_9"]
+    assert audit["selection"] == "schematic"
+    assert audit["individual_sources"][0]["sha256"]
+    assert audit_sram_namespace(bundle, names[1])["excluded_internal_hcells"] == ["driver", "driver_9"]
+    assert audit_sram_namespace(bundle, "ChipTop")["macro_circuits_match_individual_sources"] == sorted(names)
+    netlist.write_text("module ChipTop; endmodule\n")
+    assert audit_sram_namespace(bundle, "ChipTop", [netlist])["macro_circuits_match_individual_sources"] == []
+    netlist.write_text(f"{names[1]} mem ( .d(d) );\n")
+    (tmp_path / names[1] / (names[1] + ".spice")).write_text(leaf("driver", 3) + macro(names[1], "driver"))
+    with pytest.raises(ValueError, match="Aggregate differs"):
+        audit_sram_namespace(bundle, "ChipTop", [netlist])
 
 
 def test_sram_edge_sizing_keeps_models_pins_and_strict_comparison_rules():
@@ -288,8 +475,12 @@ def test_por_precision_correction_changes_only_the_original_schmitt_resistor_len
         helper["correct_por_source"](original + original)
 
 
-@pytest.mark.parametrize("mode", ["new", "existing", "wrong_orientation", "wrong_net"])
-def test_por_vddio_via_geometry_guards_and_idempotence(mode):
+@pytest.mark.parametrize("filler_master", [
+    "sky130_ef_io__com_bus_slice_20um",
+    "sky130_ef_io__connect_vcchib_vccd_and_vswitch_vddio_and_vssio_vssa_vssd_slice_20um",
+])
+@pytest.mark.parametrize("mode", ["new", "existing", "wrong_orientation", "wrong_net", "wrong_master"])
+def test_por_vddio_via_geometry_guards_and_idempotence(mode, filler_master):
     executable = shutil.which("tclsh")
     if executable is None:
         pytest.skip("tclsh unavailable")
@@ -297,11 +488,11 @@ def test_por_vddio_via_geometry_guards_and_idempotence(mode):
     stub = r'''
 set created 0
 proc get_db {object args} {
-    global mode
+    global mode filler_master
     set attr [lindex $args 0]
     if {$object eq "insts"} {
         if {$attr eq "por"} { return porObj }
-        if {$attr eq "IO_FILLER_MANUAL_S_3"} { return fillerObj }
+        if {$attr eq "IO_FILLER_POR_TAP"} { return fillerObj }
     }
     if {$object eq "porObj"} {
         switch -- $attr {
@@ -312,7 +503,10 @@ proc get_db {object args} {
     }
     if {$object eq "fillerObj"} {
         switch -- $attr {
-            .base_cell.name { return sky130_ef_io__com_bus_slice_20um }
+            .base_cell.name {
+                if {$mode eq "wrong_master"} { return sky130_ef_io__com_bus_slice_10um }
+                return $filler_master
+            }
             .orient { if {$mode eq "wrong_orientation"} { return r0 }; return r180 }
             .bbox { return {{3264.0 0.0 3284.0 197.965}} }
         }
@@ -345,10 +539,10 @@ proc create_via {args} {
     return newVia
 }
 '''
-    command = f"set mode {mode}\n" + stub + f"\nset status [catch {{source {{{hook}}}}} message]\n"
-    if mode in ("wrong_orientation", "wrong_net"):
+    command = f"set mode {mode}\nset filler_master {filler_master}\n" + stub + f"\nset status [catch {{source {{{hook}}}}} message]\n"
+    if mode in ("wrong_orientation", "wrong_net", "wrong_master"):
         command += 'if {!$status || $created != 0} { error "Guard did not reject the change" }\n'
-        command += ('if {![string match {*R180*} $message]} { error $message }\n' if mode == "wrong_orientation"
+        command += ('if {![string match {*R180*} $message]} { error $message }\n' if mode in ("wrong_orientation", "wrong_master")
                     else 'if {![string match {*Another net*} $message]} { error $message }\n')
     else:
         command += 'if {$status} { error $message }\n'
@@ -515,47 +709,78 @@ def test_quiet_supply_tie_is_scoped_guarded_and_created_once(chip_driver, tmp_pa
     assert len(commands) == 1
     tcl = tmp_path / "quiet-tie.tcl"
     tcl.write_text(commands[0])
-    script = '''
+    script = r'''
 set test_shapes {}
-set test_orient r0
-set test_bbox {{204 4990.035 224 5188.000}}
-proc get_db {args} {
-    if {[lindex $args 0] eq "insts"} {return IO_FILLER_N_0}
-    switch [lindex $args 1] {
-        .base_cell.name {return sky130_ef_io__connect_vcchib_vccd_and_vswitch_vddio_and_vssio_vssa_vssd_slice_20um}
-        .orient {return $::test_orient}
-        .bbox {return $::test_bbox}
-        default {error "Unexpected DB query"}
+set test_insts {arbitrary_n arbitrary_s arbitrary_e arbitrary_w separate_domain}
+array set orient {arbitrary_n r0 arbitrary_s r180 arbitrary_e r270 arbitrary_w r90 separate_domain r0}
+proc get_db {object attr args} {
+    if {$object eq "insts"} {return $::test_insts}
+    if {$attr eq ".pg_pins"} {
+        return "$object:[expr {[string match *VDDIO_Q* $args] ? {Q} : {M}}]"
+    }
+    if {$attr eq ".pg_base_pin.physical_pins.layer_shapes"} {return $object:layers}
+    if {$attr eq ".shapes"} {
+        if {[string match *:Q:layers $object]} {return Qshape}
+        return {Mshape_lower Mshape_upper}
+    }
+    if {$attr eq ".type"} {return rect}
+    if {$attr eq ".rect"} {
+        switch $object {
+            Qshape {return {{0 62.05 20 66.5}}}
+            Mshape_lower {return {{0 17.75 20 22.4}}}
+            Mshape_upper {return {{0 68 20 92.965}}}
+            default {return $::wire_rect($object)}
+        }
+    }
+    if {$attr eq ".net"} {
+        if {$object eq "separate_domain:Q"} {return quietNet}
+        return supplyNet
+    }
+    if {$attr eq ".name"} {
+        if {$object eq "supplyNet"} {return CUSTOM_IO_SUPPLY}
+        return $object
+    }
+    error "Unexpected DB query: $object $attr $args"
+}
+proc get_transform_shapes {args} {
+    set inst [lindex $args 1]
+    lassign [lindex $args 3] x0 y0 x1 y1
+    switch $::orient($inst) {
+        r0   {return [list [expr {$x0+204}] [expr {$y0+4990.035}] [expr {$x1+204}] [expr {$y1+4990.035}]]}
+        r180 {return [list [expr {120-$x1}] [expr {197.965-$y1}] [expr {120-$x0}] [expr {197.965-$y0}]]}
+        r90  {return [list [expr {197.965-$y1}] [expr {$x0+300}] [expr {197.965-$y0}] [expr {$x1+300}]]}
+        r270 {return [list [expr {$y0+9802.035}] [expr {520-$x1}] [expr {$y1+9802.035}] [expr {520-$x0}]]}
     }
 }
-proc create_shape {args} {lappend ::test_shapes $args; return test_shape}
+proc get_obj_in_area {args} {return [array names ::wire_rect]}
+proc create_shape {args} {
+    if {[lindex $args 1] ne "CUSTOM_IO_SUPPLY" || [lindex $args 3] ne "met4"} {error "Wrong net/layer"}
+    set obj wire[llength $::test_shapes]
+    set ::wire_rect($obj) [lindex $args 5]
+    lappend ::test_shapes $args
+    return $obj
+}
 '''
     script += f"source {{{tcl}}}\nsource {{{tcl}}}\n"
     script += '''
-if {[llength $test_shapes] != 1} {error "Duplicate supply tie"}
+if {[llength $test_shapes] != 4} {error "Missed an orientation, duplicated a tie, or tied separate supplies"}
 set shape [lindex $test_shapes 0]
-if {[lindex $shape 1] ne "VDDIO" || [lindex $shape 3] ne "met4"} {error "Wrong tie net/layer"}
 foreach actual [lindex $shape 5] expected {213.5 5055.535 214.5 5059.035} {
     if {abs($actual-$expected) > 0.000001} {error "Wrong tie position"}
 }
-unset sky130_quiet_vddio_tie
-set test_orient mx
-'''
-    script += f'if {{![catch {{source {{{tcl}}}}} message]}} {{error "Accepted an unsupported orientation"}}\n'
-    script += '''
-if {[llength $test_shapes] != 1} {error "Created a shape after orientation guard failure"}
-set test_orient r0
-set test_bbox {{204 4990.035 224 5190.035}}
-'''
-    script += f'if {{![catch {{source {{{tcl}}}}} message]}} {{error "Accepted incorrect filler dimensions"}}\n'
-    script += '''
-if {![string match "*expected 20 x 197.965 um" $message]} {error "Missing dimension diagnostic"}
-if {[llength $test_shapes] != 1} {error "Created a shape after dimension guard failure"}
+foreach shape [lrange $test_shapes 1 end] expected {{109.5 128.965 110.5 132.465} {9867.535 509.5 9871.035 510.5} {128.965 309.5 132.465 310.5}} {
+    foreach actual [lindex $shape 5] coordinate $expected {
+        if {abs($actual-$coordinate) > 0.000001} {error "Wrong rotated tie position"}
+    }
+}
+if {[llength [sky130_quiet_bridge {0 0 20 2} {0 1 20 3}]] != 2} {error "Overlapping pins not recognized"}
+if {[sky130_quiet_bridge {0 0 2 2} {5 5 7 7}] ne ""} {error "Accepted a diagonal bridge"}
 puts "QUIET_TIE_VALIDATED"
 '''
     result = subprocess.run([shutil.which("tclsh")], input=script, text=True,
                             capture_output=True, check=True)
     assert "QUIET_TIE_VALIDATED" in result.stdout, result.stderr
+    assert result.stderr == "", result.stderr
     tool._sky130_use_io_cells = False
     chip_driver["tie_quiet_vddio_rail"](tool)
     assert len(commands) == 1
@@ -568,14 +793,13 @@ def test_mixed_profile_adds_guarded_por_via_to_export_hook(tmp_path, chip_driver
     tool.append = commands.append
     chip_driver["tie_quiet_vddio_rail"](tool)
     root = Path(__file__).resolve().parents[2]
-    assert commands == [(root / "sky130-quiet-vddio.tcl").read_text(),
-                        (root / "sky130-por-vddio.tcl").read_text()]
+    assert commands == [f"source {{{root / 'sky130-quiet-vddio.tcl'}}}",
+                        f"source {{{root / 'sky130-por-vddio.tcl'}}}"]
 
 
 def test_chip_verification_stream_uses_configured_por(tmp_path, chip_driver):
     settings = {
         "technology.sky130.use_io_cells": True,
-        "technology.sky130.por_drc_lvs_gds": None,
         "par.inputs.gds_merge": True,
         "par.inputs.gds_precision_mode": "auto",
     }
@@ -596,14 +820,6 @@ def test_chip_verification_stream_uses_configured_por(tmp_path, chip_driver):
     write_layout(tool)
     assert str(por) in commands[-1]
     assert "/tools/C/rohankumar" not in commands[-1]
-    alternate = tmp_path / "alternate.gds"
-    settings["technology.sky130.por_drc_lvs_gds"] = str(alternate)
-    with pytest.raises(FileNotFoundError, match="PoR DRC/LVS layout"):
-        write_layout(tool)
-    alternate.touch()
-    write_layout(tool)
-    assert str(por) not in commands[-1]
-    assert str(alternate) in commands[-1]
     assert "stdcells.gds" in commands[-1]
 
 
